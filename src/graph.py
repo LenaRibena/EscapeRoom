@@ -1,66 +1,73 @@
 import matplotlib.pyplot as plt
 import networkx as nx
 import numpy as np
-
 from scipy.stats import gamma
 
 class Building(object):
     def __init__(self,
                  difficulty: int = 3,
+                 node_res: int = 1,
                  verbose: bool = False) -> None:
         assert isinstance(difficulty, int) and difficulty in np.arange(1, 11), "difficulty should be between 1 and 10"
         
         self.configure_difficulty(difficulty)
         self.start_pos = (self.length-1, self.width-1, self.floors-1)
         self.exit_pos = (0, 0, 0)
+        self.node_res = node_res
         
         invalid_graph = True
         while invalid_graph:
-            graph = self.initialize_graph()
-            path = self.generate_path(graph=graph, 
+            self.graph = self.initialize_graph()
+            path = self.generate_path(graph=self.graph, 
                                             start=self.start_pos, 
                                             targets=[self.exit_pos], 
                                             path=np.empty((0, 3), dtype = int), 
                                             visited=set(), 
+                                            reserved_space=set(),
                                             p_intra=self.p_intra_sol,
                                             p_inter=self.p_inter_sol,
                                             min_edges=self.min_edges,
                                             max_edges=self.max_edges)
             self.path = list(map(tuple, path.tolist()))
             
-            self.graph = self.update_graph(graph=graph, path=self.path)
+            self.graph = self.update_graph(graph=self.graph, path=self.path)
             
             if verbose:
-                self.display_graph(graph=graph)
+                self.display_graph(graph=self.graph)
             
             self.graph, self.all_valid_notes = self.populate_graph(graph=self.graph, 
                                             path=self.path, 
                                             non_solution_edges=self.non_solution_edges,
                                             p_intra_pop=self.p_intra_pop,
                                             p_inter_pop=self.p_inter_pop)
-            losing_nodes, unreachable_nodes = self.validate_graph()
+            losing_nodes, unreachable_nodes, errors = self.validate_graph()
+            print("Population errors")
+            print(errors)
             
             if not self.allow_dead_ends:
                 for start in losing_nodes:
-                    path = self.generate_path(graph=graph, 
+                    path = self.generate_path(graph=self.graph, 
                                             start=start, 
                                             targets=self.path, 
                                             path=np.empty((0, 3), dtype = int), 
                                             visited=set(), 
-                                            p_intra=self.p_intra_sol if not graph.nodes[start]["type"].endswith("tail") else 1,
-                                            p_inter=self.p_inter_sol if not graph.nodes[start]["type"].endswith("tail") else 0,
+                                            reserved_space=set(),
+                                            p_intra=self.p_intra_sol if not self.graph.nodes[start]["type"].endswith("tail") else 1,
+                                            p_inter=self.p_inter_sol if not self.graph.nodes[start]["type"].endswith("tail") else 0,
                                             min_edges=1,
                                             max_edges=3)
                     path = list(map(tuple, path.tolist()))
-                    self.graph = self.update_graph(graph=graph, path=path)
+                    self.graph = self.update_graph(graph=self.graph, path=path)
                     
-                    _, unreachable_nodes = self.validate_graph()
+                    _, unreachable_nodes, errors = self.validate_graph()
                     if unreachable_nodes:
-                        print("Invalid graph: There are now nodes that are unreachable from the start")
+                        print("Unreachable nodes:")
+                        print(errors)
                 
-                losing_nodes, _ = self.validate_graph()
+                losing_nodes, _, errors = self.validate_graph()
                 if losing_nodes:
-                    print("Invalid graph: There are still dead ends that cannot reach the exit")
+                    print("Dead end nodes:")
+                    print(errors)
                 
             if unreachable_nodes == [] and (self.allow_dead_ends or losing_nodes == []):
                 invalid_graph = False
@@ -96,7 +103,9 @@ class Building(object):
         graph = nx.DiGraph(nx.create_empty_copy(graph))
         nx.set_node_attributes(graph, "wall", "type")
         nx.set_node_attributes(graph, True, "dead_end")
+        nx.set_node_attributes(graph, False, "traversable")
         graph.nodes[self.start_pos]["type"] = "floor"
+        graph.nodes[self.start_pos]["traversable"] = True
         
         return graph
 
@@ -133,6 +142,7 @@ class Building(object):
                       targets: list[tuple[int]], 
                       path: list,
                       visited: set,
+                      reserved_space: set,
                       min_edges: int = 2,
                       max_edges: int = 10,
                       p_intra: float = 0.9,
@@ -160,6 +170,9 @@ class Building(object):
             avail_neigh = self.get_neighbors(start, step=c)
             new_p_intra, new_p_inter = self.update_transition_probabilities(p_intra, p_inter, step=c)
             
+            if not avail_neigh:
+                continue
+            
             # Reorder neighbors according to their distance from the source node
             w_neigh = self.gaussian_weight(np.repeat([start], len(avail_neigh), axis = 0), avail_neigh, std = self.std)
             w_neigh = w_neigh / sum(w_neigh)
@@ -167,18 +180,53 @@ class Building(object):
 
             for idx in neigh_order_idx:
                 n = avail_neigh[idx]
-                if n not in visited and (graph.nodes[n]["type"] == "wall" or (n in targets and graph.nodes[n]["type"] == "floor")):
-                    solution = self.generate_path(graph,
-                                                  n,
-                                                  targets,
-                                                  path,
-                                                  visited,
-                                                  min_edges=min_edges,
-                                                  max_edges=max_edges,
-                                                  p_intra=new_p_intra,
-                                                  p_inter=new_p_inter)
-                    if solution.size != 0:
-                        return solution
+                
+                # Only expand for non-visited wall nodes or 
+                # (in the case of dead end removal) solution path floor nodes
+                if n in visited:
+                    continue
+                if not (graph.nodes[n]["type"] == "wall" or (n in targets and graph.nodes[n]["type"] == "floor")):
+                    continue
+                
+                newly_reserved = set()
+                
+                if c == "inter":
+                    intersected = self.get_intersected_nodes(start, n)
+
+                    # Reject stairs/slides crossing this branch's floor path
+                    if intersected & visited:
+                        continue
+
+                    # Reject stairs/slides crossing another proposed stair/slide
+                    if intersected & reserved_space:
+                        continue
+
+                    # Reject geometry already committed to the graph.
+                    # This matters especially during dead-end removal.
+                    if any(
+                        graph.nodes[node]["type"] != "wall"
+                        for node in intersected
+                    ):
+                        continue
+
+                    newly_reserved = intersected
+                    reserved_space.update(newly_reserved)
+                    
+                solution = self.generate_path(graph,
+                                                n,
+                                                targets,
+                                                path,
+                                                visited,
+                                                reserved_space,
+                                                min_edges=min_edges,
+                                                max_edges=max_edges,
+                                                p_intra=new_p_intra,
+                                                p_inter=new_p_inter)
+                if solution.size != 0:
+                    return solution
+
+                # Backtrack: release reservations made by this candidate
+                reserved_space.difference_update(newly_reserved)
 
         visited.remove(start)
         return no_solution
@@ -220,7 +268,7 @@ class Building(object):
             order = np.random.choice(["intra", "inter"], 2, p = [p_intra, p_inter], replace=False) if p_intra != 1 else ["intra"]
             for c in order:
                 avail_neigh = self.get_neighbors(node, step=c)
-                avail_neigh = self.prune_neighbors(graph, node, avail_neigh)
+                avail_neigh = self.prune_neighbors(graph, node, avail_neigh, step=c)
                     
                 if avail_neigh:
                     break
@@ -266,15 +314,44 @@ class Building(object):
             avail_neigh = np.indices((self.length, self.width, self.floors)).reshape(3, -1).T
             avail_neigh = avail_neigh[avail_neigh[...,-1] != node[-1]]
             avail_neigh = list(map(tuple, avail_neigh.tolist()))
+            # TODO: Do a wall check on these
         
         return avail_neigh
 
     def prune_neighbors(self,
                         graph: nx.DiGraph,
                         node: tuple[int],
-                        neigbors: list[tuple[int]]) -> list[tuple[int]]:
+                        neigbors: list[tuple[int]],
+                        step: str) -> list[tuple[int]]:
+
+        node_type = graph.nodes[node]["type"]
+
         # Prune available neighbors
-        for n in neigbors.copy():                    
+        for n in neigbors.copy():
+            neighbor_type = graph.nodes[n]["type"]
+            
+            if step == "inter":
+                # Inter floor connections must start at a floor tile...
+                if node_type != "floor":
+                    neigbors.remove(n)
+                    continue
+            
+                #... and end at a wall tile
+                if neighbor_type != "wall":
+                    neigbors.remove(n)
+                    continue
+                
+            # No traversal on spaces occupied by empty space
+            if neighbor_type == "empty":
+                neigbors.remove(n)
+                continue
+            
+            # If it intersects another node, it shouldn't be allowed
+            intersections = self.get_intersected_nodes(node, n)
+            if any(graph.nodes[i]["type"] != "wall" for i in intersections):
+                neigbors.remove(n)
+                continue
+            
             # We don't want open spaces/loops # TODO: Consider whether this should be included
             if nx.has_path(graph, node, n):
                 neigbors.remove(n)
@@ -316,25 +393,122 @@ class Building(object):
         return new_p_intra, new_p_inter
         
 
-    def validate_graph(self) -> tuple[list[tuple[int]], list[tuple[int]]]:
-        reachable = nx.descendants(self.graph, self.start_pos)
-        reachable.add(self.start_pos)
+    def validate_graph(self) -> tuple[list[tuple], list[tuple], list[str]]:
+        graph = self.graph
+
         unreachable = []
         dead_ends = []
-        
-        for u in self.graph.nodes:
-            if self.graph.nodes[u]["type"] == "wall":
-                continue
-            
-            # Check for dead ends where the goal isn't reachable
-            if self.graph.nodes[u]["dead_end"] and not nx.has_path(self.graph, u, self.exit_pos):
-                dead_ends.append(u)
-            
-            # Check for unreachable nodes from the start
-            if u not in reachable:
-                unreachable.append(u)
-        
-        return dead_ends, unreachable
+        errors = []
+
+        # Check that start and exit exist
+        if self.start_pos not in graph:
+            errors.append(f"Start node {self.start_pos} is missing")
+            return dead_ends, unreachable, errors
+
+        if self.exit_pos not in graph:
+            errors.append(f"Exit node {self.exit_pos} is missing")
+            return dead_ends, unreachable, errors
+
+        # Check reachability from the start
+        reachable = nx.descendants(graph, self.start_pos)
+        reachable.add(self.start_pos)
+
+        # Check every traversable node
+        for node, attr in graph.nodes(data=True):
+            node_type = attr.get("type")
+            traversable = attr.get("traversable", False)
+            dead_end = attr.get("dead_end", False)
+
+            if traversable:
+                # Every traversable node must be reachable from start
+                if node not in reachable:
+                    unreachable.append(node)
+
+                # Dead ends must have a route to the exit
+                if dead_end and not nx.has_path(graph, node, self.exit_pos):
+                    dead_ends.append(node)
+
+            # Walls and empty spaces must not be traversable
+            if node_type in ("wall", "empty") and traversable:
+                errors.append(
+                    f"Node {node} is marked traversable but has type '{node_type}'"
+                )
+
+            # Check that stair and slide heads have the correct outgoing edge
+            if node_type in ("stair_head", "slide_head"):
+                expected_edge = "stair" if node_type == "stair_head" else "slide"
+
+                matching_edges = [
+                    (u, v, data)
+                    for u, v, data in graph.out_edges(node, data=True)
+                    if data.get("type") == expected_edge
+                ]
+
+                if len(matching_edges) != 1:
+                    errors.append(
+                        f"{node_type} {node} should have exactly one outgoing "
+                        f"'{expected_edge}' edge"
+                    )
+
+            # Check that stair and slide tails have a corresponding incoming edge
+            if node_type in ("stair_tail", "slide_tail"):
+                expected_edge = "stair" if node_type == "stair_tail" else "slide"
+
+                matching_edges = [
+                    (u, v, data)
+                    for u, v, data in graph.in_edges(node, data=True)
+                    if data.get("type") == expected_edge
+                ]
+
+                if not matching_edges:
+                    errors.append(
+                        f"{node_type} {node} has no incoming '{expected_edge}' edge"
+                    )
+
+        # Validate every edge
+        for u, v, data in graph.edges(data=True):
+            edge_type = data.get("type")
+
+            if not graph.nodes[u].get("traversable", False):
+                errors.append(f"Edge {u} -> {v} starts at a non-traversable node")
+
+            if not graph.nodes[v].get("traversable", False):
+                errors.append(f"Edge {u} -> {v} ends at a non-traversable node")
+
+            if edge_type == "floor":
+                # Floor connections must stay on the same floor
+                if u[2] != v[2]:
+                    errors.append(f"Floor edge {u} -> {v} changes floors")
+
+                # Floor connections must be directly adjacent
+                elif abs(u[0] - v[0]) + abs(u[1] - v[1]) != 1:
+                    errors.append(f"Invalid floor connection: {u} -> {v}")
+
+            elif edge_type == "stair":
+                if graph.nodes[u].get("type") != "stair_head":
+                    errors.append(f"Stair edge {u} -> {v} does not start at a stair head. Got {graph.nodes[u].get('type')}")
+
+                if graph.nodes[v].get("type") != "stair_tail":
+                    errors.append(f"Stair edge {u} -> {v} does not end at a stair tail. Got {graph.nodes[v].get('type')}")
+
+                if u[2] >= v[2]:
+                    errors.append(f"Stair edge {u} -> {v} does not ascend")
+
+            elif edge_type == "slide":
+                if graph.nodes[u].get("type") != "slide_head":
+                    errors.append(f"Slide edge {u} -> {v} does not start at a slide head. Got {graph.nodes[u].get('type')}")
+
+                if graph.nodes[v].get("type") != "slide_tail":
+                    errors.append(f"Slide edge {u} -> {v} does not end at a slide tail. Got {graph.nodes[v].get('type')}")
+
+                if u[2] <= v[2]:
+                    errors.append(f"Slide edge {u} -> {v} does not descend.")
+
+            else:
+                errors.append(f"Edge {u} -> {v} has invalid type '{edge_type}'")
+
+        return dead_ends, unreachable, errors
+
 
     def update_graph(self,
                      graph: nx.DiGraph,
@@ -342,6 +516,8 @@ class Building(object):
         # Draw solution path
         for node_start, node_end in zip(path[:-1], path[1:]):
             graph.nodes[node_start]["dead_end"] = False
+            graph.nodes[node_start]["traversable"] = True
+            graph.nodes[node_end]["traversable"] = True
             
             # Ascend
             if node_start[-1] < node_end[-1]:
@@ -349,18 +525,30 @@ class Building(object):
                 graph.add_edge(node_start, node_end, type="stair")
                 graph.nodes[node_start]["type"] = "stair_head"
                 graph.nodes[node_end]["type"] = "stair_tail"
+                nodes_to_update = self.get_intersected_nodes(node_start, node_end)
+                
+                for node in nodes_to_update:
+                    if graph.nodes[node]["type"] == "wall":
+                        graph.nodes[node]["type"] = "empty"
             # Descend
             elif node_start[-1] > node_end[-1]:
                 graph.remove_edges_from(list(graph.out_edges(node_start)))
                 graph.add_edge(node_start, node_end, type="slide")
                 graph.nodes[node_start]["type"] = "slide_head"
                 graph.nodes[node_end]["type"] = "slide_tail"
+
+                nodes_to_update = self.get_intersected_nodes(node_start, node_end)
+                
+                for node in nodes_to_update:
+                    if graph.nodes[node]["type"] == "wall":
+                        graph.nodes[node]["type"] = "empty"
             # Stay
             else:        
                 attr = nx.get_node_attributes(graph, "type")
                 graph.add_edge(node_start, node_end, type="floor")
                 
-                graph.nodes[node_end]["type"] = "floor"
+                if not attr[node_end] in ("stair_head", "stair_tail", "slide_head", "slide_tail"):
+                    graph.nodes[node_end]["type"] = "floor"
                 
                 # If the node we go to ascends/descends or is the exit, it shouldn't be bidirectional
                 if not (attr[node_end] == "stair_head" or attr[node_end] == "slide_head" or node_end == self.exit_pos):
@@ -371,38 +559,126 @@ class Building(object):
             
         return graph
 
-    def display_graph(self, graph: nx.DiGraph) -> None:
+    @staticmethod
+    def ray_intersects_many_aabbs(origin, direction, boxes_min, boxes_max, max_dist=np.inf):
+        """
+        origin: (3,) array-like [x, y, z]
+        direction: (3,) array-like [dx, dy, dz] (does not need to be normalized)
+        boxes_min: (M, 3) array of min corners for M boxes
+        boxes_max: (M, 3) array of max corners for M boxes
+        max_dist: float (use 1.0 if direction is a segment vector p2 - p1)
+        
+        Returns:
+            hits: (M,) boolean array
+            t_enter: (M,) float array of entry distances (np.nan if missed)
+        """
+        origin = np.asarray(origin, dtype=np.float64)
+        direction = np.asarray(direction, dtype=np.float64)
+        boxes_min = np.asarray(boxes_min, dtype=np.float64)
+        boxes_max = np.asarray(boxes_max, dtype=np.float64)
+
+        # Precompute inverse direction once for the single ray
+        with np.errstate(divide='ignore', invalid='ignore'):
+            inv_dir = 1.0 / direction
+            t1 = (boxes_min - origin) * inv_dir
+            t2 = (boxes_max - origin) * inv_dir
+
+        # Entry and exit per axis across all M boxes
+        t_min_axis = np.minimum(t1, t2)
+        t_max_axis = np.maximum(t1, t2)
+
+        # Largest entry and smallest exit across X, Y, Z
+        t_enter = np.max(t_min_axis, axis=1)
+        t_exit = np.min(t_max_axis, axis=1)
+
+        # Clamp entry to 0.0 (handles origin starting inside a box)
+        t_enter_clamped = np.maximum(t_enter, 0.0)
+
+        # Valid hit check
+        hits = (t_exit >= t_enter_clamped) & (t_exit >= 0.0) & (t_enter_clamped <= max_dist)
+        t_enter_out = np.where(hits, t_enter_clamped, np.nan)
+
+        return hits, t_enter_out
+    
+    def get_intersected_nodes(self, node_start: tuple[int], node_end: tuple[int]) -> set:
+        
+        direction = np.array(node_end) - np.array(node_start)
+        
+        bbox = np.mgrid[min(node_start[0], node_end[0]):max(node_start[0], node_end[0])+1,
+                        min(node_start[1], node_end[1]):max(node_start[1], node_end[1])+1,
+                        min(node_start[2], node_end[2]):max(node_start[2], node_end[2])+1].reshape(3, -1).T
+        
+        # Remove start and end node
+        bbox = bbox[~np.all(bbox == node_start, axis=1)]
+        bbox = bbox[~np.all(bbox == node_end, axis=1)]
+        
+        if len(bbox) == 0:
+            return set()
+        
+        bbox_min = bbox - self.node_res / 2 + 1e-5
+        bbox_max = bbox + self.node_res / 2 - 1e-5
+
+        # TODO: Do the ray intersection twice with the node
+        # start shifted by half the stair width 
+        # and get the union of the two
+        hits, _ = self.ray_intersects_many_aabbs(node_start, direction, bbox_min, bbox_max, max_dist=1)
+    
+        return set(map(tuple, bbox[hits].tolist()))
+    
+
+    def display_graph(self, graph: nx.DiGraph, show_walls: bool = False) -> None:
 
         fig = plt.figure(figsize=(10, 8))
         ax = fig.add_subplot(111, projection='3d')
 
-        # Fixed arrowhead length in data coordinates
         arrow_size = 0.2
 
+        # Display wall nodes
+        wall_nodes = []
+        if show_walls:
+            wall_nodes = [
+                node
+                for node, data in graph.nodes(data=True)
+                if data.get("type") == "wall"
+            ]
+
+        if wall_nodes:
+            x, y, z = zip(*wall_nodes)
+
+            ax.scatter(
+                x, y, z,
+                color="black",
+                marker="s",
+                s=20,
+                alpha=0.5,
+                label="Walls"
+            )
+
+        # Display edges
         for u, v, data in graph.edges(data=True):
 
             kind = data["type"]
 
             if kind == "slide":
-                color = 'green'
+                color = "green"
             elif kind == "stair":
-                color = 'red'
+                color = "red"
             else:
-                color = 'gray'
+                color = "gray"
 
-            # Direction vector
             dx = v[0] - u[0]
             dy = v[1] - u[1]
             dz = v[2] - u[2]
 
             length = np.sqrt(dx**2 + dy**2 + dz**2)
 
-            # Unit direction vector
+            if length == 0:
+                continue
+
             dx /= length
             dy /= length
             dz /= length
 
-            # Draw complete edge
             ax.plot(
                 [u[0], v[0]],
                 [u[1], v[1]],
@@ -412,7 +688,6 @@ class Building(object):
                 linewidth=2
             )
 
-            # Draw arrowhead with fixed length
             ax.quiver(
                 v[0] - arrow_size * dx,
                 v[1] - arrow_size * dy,
@@ -426,20 +701,24 @@ class Building(object):
                 normalize=False
             )
 
-        ax.set_xlabel('X')
-        ax.set_ylabel('Y')
-        ax.set_zlabel('Z')
+        ax.set_xlabel("X")
+        ax.set_ylabel("Y")
+        ax.set_zlabel("Z")
 
         ax.set_box_aspect([1, 1, 1])
-        ax.set_title(f"Dimensions: {self.length}x{self.width}x{self.floors}\n \
-                        solution path length: {len(self.path)} \n \
-                        number of off-road edges: {self.non_solution_edges} \n \
-                        allow dead ends: {self.allow_dead_ends}")
 
+        ax.set_title(
+            f"Dimensions: {self.length}x{self.width}x{self.floors}\n"
+            f"Solution path length: {len(self.path)}\n"
+            f"Number of off-road edges: {self.non_solution_edges}\n"
+            f"Allow dead ends: {self.allow_dead_ends}"
+        )
+
+        ax.legend()
         plt.show()
 
 if __name__ == "__main__":
-    diff = 7
+    diff = 1
     # np.random.seed(2)
     building = Building(difficulty=diff, verbose = True)
     
