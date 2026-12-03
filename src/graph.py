@@ -3,6 +3,11 @@ import networkx as nx
 import numpy as np
 from scipy.stats import gamma
 
+HUMAN_HEIGHT = 0.65
+STAIR_HEIGHT = 0.07
+MARGIN = 0.03
+
+
 class Building(object):
     def __init__(self,
                  difficulty: int = 3,
@@ -13,6 +18,7 @@ class Building(object):
         self.configure_difficulty(difficulty)
         self.start_pos = (self.length-1, self.width-1, self.floors-1)
         self.exit_pos = (0, 0, 0)
+        self.difficulty = difficulty
         self.node_res = node_res
         
         invalid_graph = True
@@ -41,6 +47,7 @@ class Building(object):
                                             p_intra_pop=self.p_intra_pop,
                                             p_inter_pop=self.p_inter_pop)
             losing_nodes, unreachable_nodes, errors = self.validate_graph()
+            self.display_graph(graph=self.graph)
             print("Population errors")
             print(errors)
             
@@ -615,14 +622,23 @@ class Building(object):
         if len(bbox) == 0:
             return set()
         
-        bbox_min = bbox - self.node_res / 2 + 1e-5
-        bbox_max = bbox + self.node_res / 2 - 1e-5
+        # The node is centered at the bounding box's bottom plane
+        bbox_min = np.array([bbox[:, 0] - self.node_res / 2,
+                             bbox[:, 1] - self.node_res / 2,
+                             bbox[:, 2]]).T
+        bbox_max = np.array([bbox[:, 0] + self.node_res / 2,
+                             bbox[:, 1] + self.node_res / 2,
+                             bbox[:, 2] + self.node_res]).T
 
-        # TODO: Do the ray intersection twice with the node
-        # start shifted by half the stair width 
-        # and get the union of the two
-        hits, _ = self.ray_intersects_many_aabbs(node_start, direction, bbox_min, bbox_max, max_dist=1)
-    
+        # Ray intersection with two parallel lines to see collision from below the stairs 
+        # and above the human walking on the stairs
+        lower_bound = node_start
+        upper_bound = np.asarray([node_start[0], node_start[1], node_start[2] + HUMAN_HEIGHT + STAIR_HEIGHT + MARGIN])
+        hits_bottom, _ = self.ray_intersects_many_aabbs(lower_bound, direction, bbox_min, bbox_max, max_dist=1)
+        hits_top, _ = self.ray_intersects_many_aabbs(upper_bound, direction, bbox_min, bbox_max, max_dist=1)
+
+        hits = hits_top | hits_bottom
+        
         return set(map(tuple, bbox[hits].tolist()))
     
 
@@ -708,9 +724,10 @@ class Building(object):
         ax.set_box_aspect([1, 1, 1])
 
         ax.set_title(
+            f"Difficulty: {self.difficulty}\n"
             f"Dimensions: {self.length}x{self.width}x{self.floors}\n"
             f"Solution path length: {len(self.path)}\n"
-            f"Number of off-road edges: {self.non_solution_edges}\n"
+            f"Number of off-road edges: {graph.number_of_edges() - (len(self.path) - 1)}\n"
             f"Allow dead ends: {self.allow_dead_ends}"
         )
 
@@ -718,7 +735,7 @@ class Building(object):
         plt.show()
 
 if __name__ == "__main__":
-    diff = 1
+    diff = 6
     # np.random.seed(2)
     building = Building(difficulty=diff, verbose = True)
     
