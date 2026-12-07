@@ -1,3 +1,4 @@
+from matplotlib.animation import FuncAnimation
 import matplotlib.pyplot as plt
 import networkx as nx
 import numpy as np
@@ -12,7 +13,8 @@ class Building(object):
     def __init__(self,
                  difficulty: int = 3,
                  node_res: int = 1,
-                 verbose: bool = False) -> None:
+                 verbose: bool = False,
+                 record: bool = False) -> None:
         assert isinstance(difficulty, int) and difficulty in np.arange(1, 11), "difficulty should be between 1 and 10"
         
         self.configure_difficulty(difficulty)
@@ -21,9 +23,16 @@ class Building(object):
         self.difficulty = difficulty
         self.node_res = node_res
         
+        self.record_history = record
+        self.graph_history = []
+        
         invalid_graph = True
         while invalid_graph:
             self.graph = self.initialize_graph()
+            
+            if self.record_history:
+                self.graph_history = [self.graph.copy()]
+                
             path = self.generate_path(graph=self.graph, 
                                             start=self.start_pos, 
                                             targets=[self.exit_pos], 
@@ -47,7 +56,7 @@ class Building(object):
                                             p_intra_pop=self.p_intra_pop,
                                             p_inter_pop=self.p_inter_pop)
             losing_nodes, unreachable_nodes, errors = self.validate_graph()
-            self.display_graph(graph=self.graph)
+
             print("Population errors")
             print(errors)
             
@@ -564,6 +573,9 @@ class Building(object):
             if node_end == self.exit_pos:
                 graph.nodes[node_end]["dead_end"] = False
             
+            if self.record_history:
+                self.graph_history.append(graph.copy())
+            
         return graph
 
     @staticmethod
@@ -734,11 +746,129 @@ class Building(object):
         ax.legend()
         plt.show()
 
+    def animate_generation(self,
+                        interval: int = 100,
+                        save_path: str = None,
+                        fps: int = 20,
+                        show_walls: bool = False) -> None:
+
+        if not self.record_history or not self.graph_history:
+            raise ValueError(
+                "No graph history available. "
+                "Create the Building with record=True."
+            )
+
+        fig = plt.figure(figsize=(10, 8))
+        ax = fig.add_subplot(111, projection="3d")
+
+        arrow_size = 0.2
+        total_steps = len(self.graph_history) - 1
+
+        def update(frame):
+            graph = self.graph_history[frame]
+
+            # Redraw the current snapshot in the existing figure
+            ax.clear()
+
+            if show_walls:
+                wall_nodes = [
+                    node for node, data in graph.nodes(data=True)
+                    if data.get("type") == "wall"
+                ]
+
+                if wall_nodes:
+                    x, y, z = zip(*wall_nodes)
+                    ax.scatter(
+                        x, y, z,
+                        color="black",
+                        marker="s",
+                        s=20,
+                        alpha=0.5,
+                        label="Walls"
+                    )
+
+            # Draw all edges present at this point in the generation
+            for u, v, data in graph.edges(data=True):
+
+                kind = data["type"]
+
+                if kind == "slide":
+                    color = "green"
+                elif kind == "stair":
+                    color = "red"
+                else:
+                    color = "gray"
+
+                dx = v[0] - u[0]
+                dy = v[1] - u[1]
+                dz = v[2] - u[2]
+
+                length = np.sqrt(dx**2 + dy**2 + dz**2)
+
+                if length == 0:
+                    continue
+
+                dx /= length
+                dy /= length
+                dz /= length
+
+                ax.plot(
+                    [u[0], v[0]],
+                    [u[1], v[1]],
+                    [u[2], v[2]],
+                    color=color,
+                    alpha=0.8,
+                    linewidth=2
+                )
+
+                ax.quiver(
+                    v[0] - arrow_size * dx,
+                    v[1] - arrow_size * dy,
+                    v[2] - arrow_size * dz,
+                    arrow_size * dx,
+                    arrow_size * dy,
+                    arrow_size * dz,
+                    color=color,
+                    arrow_length_ratio=0.5,
+                    linewidth=2,
+                    normalize=False
+                )
+
+            ax.set_xlim(-0.5, self.length - 0.5)
+            ax.set_ylim(-0.5, self.width - 0.5)
+            ax.set_zlim(0, max(1, self.floors - 1))
+
+            ax.set_xlabel("X")
+            ax.set_ylabel("Y")
+            ax.set_zlabel("Z")
+            ax.set_box_aspect([1, 1, 1])
+
+            ax.set_title(
+                f"Building generation\n"
+                f"Step: {frame}/{total_steps}\n"
+                f"Connections: {graph.number_of_edges()}"
+            )
+
+            return []
+
+        animation = FuncAnimation(
+            fig,
+            update,
+            frames=len(self.graph_history),
+            interval=interval,
+            repeat=False,
+            blit=False
+        )
+
+        if save_path is not None:
+            animation.save(save_path, fps=fps)
+
+        plt.show()
+
+
+
 if __name__ == "__main__":
-    diff = 6
+    diff = 7
     # np.random.seed(2)
-    building = Building(difficulty=diff, verbose = True)
-    
-    # TODO: Quantitatively evaluate e.g
-    # 1) Number of off-roads and how long they are for different difficulty settings
-    # 2) Parameter sweeps
+    building = Building(difficulty=diff, verbose = False, record=True)
+    building.animate_generation(interval=350, save_path="video.gif")

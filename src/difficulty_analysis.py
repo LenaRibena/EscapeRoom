@@ -20,7 +20,7 @@ def parse_args(argv):
 def main(argv=None):
     args = parse_args(argv)
     reps = args.reps
-    difficulties = np.arange(1, 11) if args.difficulties == "all" else list(map(int, args.difficulties))
+    difficulties = np.arange(1, 11) if args.difficulties == ["all"] else list(map(int, args.difficulties))
     save_dir = args.save_dir
     
     metrics = ["volume", "solution_length", "num_off_roads", "off_road_lengths", "dfs_time", "dfs_found_optimal", "dfs_visited_count"]
@@ -34,7 +34,7 @@ def main(argv=None):
             
             data[i, d, 0] = building.length * building.width * building.floors
             data[i, d, 1] = len(building.path)
-            data[i, d, 2] = building.graph.number_of_edges() - len(building.path)
+            data[i, d, 2] = building.graph.number_of_edges() - (len(building.path) - 1)
             
             # Expected length of off-roads
             off_roads = get_off_roads(building)
