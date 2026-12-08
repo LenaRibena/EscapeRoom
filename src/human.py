@@ -1,7 +1,7 @@
 import networkx as nx
 import numpy as np
 
-from graph import Building
+from src.graph import Building
 
 class Human():
     def __init__(self, exploration: float = 0.1) -> None:

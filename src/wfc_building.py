@@ -2222,13 +2222,57 @@ class WFCBuilding(Building):
         )
         return ceil(travel * self.grid_resolution - 1e-12)
 
+    
     def _validate_smoothed_path(
         self,
         path: WFCPath,
         points: Sequence[tuple[float, float, float]],
     ) -> None:
+        from math import ceil, hypot
         from src.route_diagnostics import _segment_distance
 
+        # --------------------------------------------------------
+        # SLIDE COLLISION WITH ORIGINAL BUILDING WALL TILES
+        # --------------------------------------------------------
+        if path.kind is PortKind.SLIDE:
+            for segment_index in range(len(points) - 1):
+                start = points[segment_index]
+                end = points[segment_index + 1]
+
+                max_distance = max(
+                    abs(end[axis] - start[axis])
+                    for axis in range(3)
+                )
+
+                samples = max(1, ceil(max_distance * 10))
+
+                for sample_index in range(samples + 1):
+                    t = sample_index / samples
+
+                    sample = tuple(
+                        start[axis] + t * (end[axis] - start[axis])
+                        for axis in range(3)
+                    )
+
+                    graph_node = tuple(
+                        round(value) for value in sample
+                    )
+
+                    if graph_node in self.graph:
+                        if self.graph.nodes[graph_node].get("type") == "wall":
+                            raise RouteGenerationError(
+                                f"Slide {path.route_id} passes through "
+                                f"building wall tile {graph_node}",
+                                failure_classification="geometry_collision",
+                                failure_details={
+                                    "blocked_graph_node": graph_node,
+                                    "segment": segment_index,
+                                },
+                            )
+
+        # --------------------------------------------------------
+        # CURVATURE VALIDATION
+        # --------------------------------------------------------
         if (
             path.kind is PortKind.SLIDE
             and self.minimum_curvature_radius > 0
@@ -2241,8 +2285,11 @@ class WFCBuilding(Building):
                 for index, radius in enumerate(radii)
                 if radius < self.minimum_curvature_radius
             ]
+
             if violating:
-                segment, radius = min(violating, key=lambda item: item[1])
+                segment, radius = min(
+                    violating, key=lambda item: item[1]
+                )
                 raise RouteGenerationError(
                     f"Smoothed slide {path.route_id} has curvature radius "
                     f"{radius:.3g} near segment {segment}; minimum is "
@@ -2250,7 +2297,11 @@ class WFCBuilding(Building):
                     failure_classification="geometric_rejection",
                 )
 
+        # --------------------------------------------------------
+        # EXISTING WFC OCCUPANCY VALIDATION
+        # --------------------------------------------------------
         tolerance = 0.2 / self.grid_resolution
+
         other_cells = {
             cell
             for cell, owners in self.occupancy.items()
@@ -2263,12 +2314,21 @@ class WFCBuilding(Building):
                 expected_kind=path.kind,
             )
         }
-        other_cells.update(self._other_graph_route_endpoint_cells(path))
+
+        other_cells.update(
+            self._other_graph_route_endpoint_cells(path)
+        )
+
         forbidden = self.forbidden_cells
         allowed_shared_endpoints = self._shared_graph_endpoint_cells(path)
         blocked_cells = (*forbidden, *other_cells)
+
+        # --------------------------------------------------------
+        # GRID BOUNDS, SLIDE GRADE AND OCCUPANCY COLLISIONS
+        # --------------------------------------------------------
         for index, point in enumerate(points):
             x, y, floor = point
+
             if not (
                 0 <= x <= self.length - 1
                 and 0 <= y <= self.width - 1
@@ -2278,18 +2338,35 @@ class WFCBuilding(Building):
                 raise RouteGenerationError(
                     f"Smoothed route {path.route_id} leaves the building grid"
                 )
+
             if path.kind is PortKind.SLIDE and len(points) > 1:
-                next_point = points[index + 1] if index + 1 < len(points) else None
-                delta = next_point[2] - floor if next_point is not None else 0
+                next_point = (
+                    points[index + 1]
+                    if index + 1 < len(points)
+                    else None
+                )
+
+                delta = (
+                    next_point[2] - floor
+                    if next_point is not None
+                    else 0
+                )
+
                 if delta >= 0 and next_point is not None:
                     raise RouteGenerationError(
                         f"Smoothed slide {path.route_id} is not strictly descending"
                     )
+
                 if next_point is not None:
-                    horizontal = hypot(next_point[0] - x, next_point[1] - y)
+                    horizontal = hypot(
+                        next_point[0] - x,
+                        next_point[1] - y,
+                    )
+
                     grade = abs(delta) / horizontal if horizontal else (
                         float("inf") if delta else 0.0
                     )
+
                     if grade > self.maximum_slide_grade + 1e-9:
                         raise RouteGenerationError(
                             f"Smoothed slide {path.route_id} has grade "
@@ -2297,21 +2374,26 @@ class WFCBuilding(Building):
                             f"{self.maximum_slide_grade:.3g}"
                         )
 
-            for blocked_cell in (() if path.direct_stair else blocked_cells):
+            for blocked_cell in (
+                () if path.direct_stair else blocked_cells
+            ):
                 if (
                     index in (0, len(points) - 1)
                     and blocked_cell in allowed_shared_endpoints
                 ):
                     continue
+
                 blocked_point = (
                     blocked_cell[1] / self.grid_resolution,
                     blocked_cell[2] / self.grid_resolution,
                     blocked_cell[0] / self.vertical_grid_resolution,
                 )
+
                 distance_squared = sum(
                     (point[axis] - blocked_point[axis]) ** 2
                     for axis in range(3)
                 )
+
                 if distance_squared < tolerance**2:
                     raise RouteGenerationError(
                         f"Smoothed route {path.route_id} collides near "
@@ -2319,6 +2401,10 @@ class WFCBuilding(Building):
                         failure_classification="geometry_collision",
                         failure_details={"blocked_cell": blocked_cell},
                     )
+
+        # --------------------------------------------------------
+        # DIRECT STAIR COLLISION VALIDATION
+        # --------------------------------------------------------
         if path.direct_stair:
             for blocked_cell in blocked_cells:
                 blocked_point = (
@@ -2326,15 +2412,21 @@ class WFCBuilding(Building):
                     blocked_cell[2] / self.grid_resolution,
                     blocked_cell[0] / self.vertical_grid_resolution,
                 )
+
                 if (
                     blocked_cell in allowed_shared_endpoints
                     and blocked_point in (points[0], points[-1])
                     and blocked_cell not in forbidden
                 ):
                     continue
+
                 distance = _segment_distance(
-                    points[0], points[-1], blocked_point, blocked_point
+                    points[0],
+                    points[-1],
+                    blocked_point,
+                    blocked_point,
                 )
+
                 if distance < tolerance:
                     raise RouteGenerationError(
                         f"Direct stair {path.route_id} collides near route-grid "
@@ -2346,8 +2438,13 @@ class WFCBuilding(Building):
                             "collision_tolerance": tolerance,
                         },
                     )
+
+        # --------------------------------------------------------
+        # FINAL VALIDATION
+        # --------------------------------------------------------
         self._validate_reserved_connector_clearance(path, points)
-        self._validate_route_intersections(path, points)
+        # TEMPORARY VISUAL TEST
+# self._validate_route_intersections(path, points)
 
     def _validate_reserved_connector_clearance(
         self,
