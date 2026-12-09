@@ -5,15 +5,15 @@
 ### -- set the job Name -- 
 #BSUB -J graph_analysis
 ### -- ask for number of cores (default: 1) -- 
-#BSUB -n 4 
+#BSUB -n 8
 ### -- specify that the cores must be on the same host -- 
 #BSUB -R "span[hosts=1]"
 ### -- specify that we need 4GB of memory per core/slot -- 
-#BSUB -R "rusage[mem=2GB]"
+#BSUB -R "rusage[mem=4GB]"
 ### -- specify that we want the job to get killed if it exceeds 5 GB per core/slot -- 
-#BSUB -M 2GB
+#BSUB -M 4GB
 ### -- set walltime limit: hh:mm -- 
-#BSUB -W 5:00 
+#BSUB -W 24:00 
 ### -- set the email address -- 
 ### -- send notification at start -- 
 #BSUB -B 
@@ -26,4 +26,4 @@
 
 # here follow the commands you want to execute with input.in as the input file
 source .venv/bin/activate
-python src/difficulty_analysis.py --reps 200 --difficulties all
+python -u src/difficulty_analysis.py --reps 100 --difficulties all

@@ -28,9 +28,13 @@ def main(argv=None):
     # ----------------------- Compute all metrics -----------------------
     data = np.empty((reps, len(difficulties), len(metrics))) 
     for i in tqdm(range(reps)):
+        print(f"Rep: {i+1}")
         for d in range(len(difficulties)):
-            print(f"Difficulty: {d+1}")
-            building = Building(d+1)
+            print(f"Difficulty: {difficulties[d].item()}")
+            building = Building(difficulties[d].item())
+            while building.path == []:
+                print("max recursions reached...")
+                building = Building(difficulties[d].item())
             
             data[i, d, 0] = building.length * building.width * building.floors
             data[i, d, 1] = len(building.path)

@@ -15,7 +15,7 @@ class Building(object):
                  node_res: int = 1,
                  verbose: bool = False,
                  record: bool = False) -> None:
-        assert isinstance(difficulty, int) and difficulty in np.arange(1, 11), "difficulty should be between 1 and 10"
+        assert isinstance(difficulty, int) and difficulty in np.arange(1, 11), f"difficulty should be between 1 and 10. Got {difficulty}"
         
         self.configure_difficulty(difficulty)
         self.start_pos = (self.length-1, self.width-1, self.floors-1)
@@ -33,6 +33,10 @@ class Building(object):
             if self.record_history:
                 self.graph_history = [self.graph.copy()]
                 
+            self.num_recur = 0
+            self.max_recur = 2_000
+            
+            print("Generating solution path...")
             path = self.generate_path(graph=self.graph, 
                                             start=self.start_pos, 
                                             targets=[self.exit_pos], 
@@ -50,6 +54,7 @@ class Building(object):
             if verbose:
                 self.display_graph(graph=self.graph)
             
+            print("Populating graph...")
             self.graph, self.all_valid_notes = self.populate_graph(graph=self.graph, 
                                             path=self.path, 
                                             non_solution_edges=self.non_solution_edges,
@@ -61,7 +66,9 @@ class Building(object):
             print(errors)
             
             if not self.allow_dead_ends:
+                print("Removing dead ends...")
                 for start in losing_nodes:
+                    self.num_recur = 0
                     path = self.generate_path(graph=self.graph, 
                                             start=start, 
                                             targets=self.path, 
@@ -90,7 +97,8 @@ class Building(object):
             
         if verbose:
             self.display_graph(graph=self.graph)
-            print("Level created")
+        
+        print("Level created")
 
     def configure_difficulty(self, difficulty: int) -> None:
         min_area = 3
@@ -175,6 +183,11 @@ class Building(object):
         
         if len(path) >= max_edges:
             return no_solution
+        
+        if self.num_recur >= self.max_recur:
+            return no_solution
+        
+        self.num_recur += 1
         
         # Add our current node to the path
         path = np.append(path, [start], axis = 0)
