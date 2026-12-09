@@ -1,0 +1,1264 @@
+
+import bpy
+import json
+import math
+import random
+import subprocess
+
+from pathlib import Path
+from mathutils import Vector, Matrix
+
+
+
+JSON_PATH = Path(
+    r"C:\Users\Dimitra\Desktop\Uni\Generative methods for computer graphics\Final Project\Github\EscapeRoom\results\difficulty_building.json"
+)
+
+PROJECT_ROOT = Path(
+    r"C:\Users\Dimitra\Desktop\Uni\Generative methods for computer graphics\Final Project\Github\EscapeRoom"
+)
+
+EXPORT_SCRIPT = PROJECT_ROOT / "generate_difficulty_building.py"
+
+COLLECTION_NAME = "EscapeRoom_Pastel_Generated"
+OBSTACLE_COLLECTION_NAME = "Obstacles"
+
+COLORS = {
+    # light grey-green floor.
+    "floor": (0.82, 0.84, 0.83, 1.0),
+
+    # sage-green floor tile.
+    "floor_alt": (0.57, 0.65, 0.57, 1.0),
+
+    "stair": (0.08, 0.42, 0.43, 1.0),
+    "slide": (0.82, 0.35, 0.48, 1.0),
+    "start": (0.20, 0.72, 0.42, 1.0),
+    "exit": (0.55, 0.20, 0.38, 1.0),
+}
+
+TILE_SIZE = 0.96
+FLOOR_CELL_SIZE = 1.0
+FLOOR_THICKNESS = 0.14
+
+# Vertical distance between floors
+FLOOR_HEIGHT_SCALE = 3.0
+
+# Obstacle sizing
+OBSTACLE_MAX_FOOTPRINT = TILE_SIZE * 0.82
+OBSTACLE_MAX_HEIGHT = 2.2
+
+# Random asset placement.
+OBSTACLE_RANDOM_SEED = 12
+OBSTACLE_SCALE_VARIATION = (0.90, 1.0)
+
+STAIR_WIDTH = 0.65
+STAIR_THICKNESS = 0.07
+STAIR_GAP = 0.04
+
+SLIDE_WIDTH = 0.55
+MARKER_RADIUS = 0.18
+
+
+def visual_z(z):
+    return float(z) * FLOOR_HEIGHT_SCALE
+
+
+
+def load_building_data():
+
+    if not JSON_PATH.exists():
+        raise FileNotFoundError(
+            f"Building JSON not found: {JSON_PATH}"
+        )
+
+    with JSON_PATH.open("r", encoding="utf-8") as file:
+        data = json.load(file)
+
+    if data.get("schema_version") != 1:
+        raise ValueError("Unsupported JSON schema.")
+
+    for key in ["building", "graph", "routes"]:
+        if key not in data:
+            raise ValueError(f"Missing JSON section: {key}")
+
+    print("Loaded building:", data["generation"])
+    print("Nodes:", len(data["graph"]["nodes"]))
+    print("Routes:", len(data["routes"]))
+
+    return data
+
+
+
+def create_material(name, color):
+
+    material = bpy.data.materials.new(name=name)
+    material.diffuse_color = color
+    material.use_nodes = True
+
+    principled = material.node_tree.nodes.get("Principled BSDF")
+
+    if principled:
+        principled.inputs["Base Color"].default_value = color
+        principled.inputs["Roughness"].default_value = 0.65
+
+    return material
+
+
+def create_materials():
+
+    return {
+        name: create_material(
+            f"Pastel_{name.title()}",
+            color
+        )
+        for name, color in COLORS.items()
+    }
+
+
+def create_generated_collection():
+
+    old_collection = bpy.data.collections.get(COLLECTION_NAME)
+
+    if old_collection:
+
+        # Delete only the previous generated collection.
+        # The original Obstacles collection is never touched.
+        for obj in list(old_collection.all_objects):
+            bpy.data.objects.remove(obj, do_unlink=True)
+
+        bpy.data.collections.remove(old_collection)
+
+    collection = bpy.data.collections.new(COLLECTION_NAME)
+
+    bpy.context.scene.collection.children.link(collection)
+
+    return collection
+
+
+def move_to_collection(obj, collection):
+
+    for old_collection in list(obj.users_collection):
+        old_collection.objects.unlink(obj)
+
+    collection.objects.link(obj)
+
+
+
+def get_obstacle_assets():
+
+    obstacle_collection = bpy.data.collections.get(
+        OBSTACLE_COLLECTION_NAME
+    )
+
+    if obstacle_collection is None:
+        raise RuntimeError(
+            "The Blender collection 'Obstacles' was not found. "
+            "Please check its exact name in the Outliner."
+        )
+
+    all_objects = set(obstacle_collection.all_objects)
+
+    if not all_objects:
+        raise RuntimeError(
+            "The 'Obstacles' collection is empty."
+        )
+
+
+    assets = [
+        obj for obj in all_objects
+        if obj.parent not in all_objects
+    ]
+
+    if not assets:
+        raise RuntimeError(
+            "No top-level obstacle assets were found."
+        )
+
+
+    print("AVAILABLE COMPLETE OBSTACLE ASSETS:")
+
+    for asset in assets:
+        child_count = len(asset.children_recursive)
+
+        print(
+            f" - {asset.name} "
+            f"({child_count} child objects)"
+        )
+
+    print("Total complete assets:", len(assets))
+
+
+    return assets
+
+
+def get_asset_hierarchy(root):
+
+    objects = [root]
+
+    for child in root.children_recursive:
+        if child not in objects:
+            objects.append(child)
+
+    return objects
+
+
+def get_world_bounds(objects):
+
+    corners = []
+
+    for obj in objects:
+
+        if obj.type != "MESH":
+            continue
+
+        for corner in obj.bound_box:
+            corners.append(
+                obj.matrix_world @ Vector(corner)
+            )
+
+    if not corners:
+        return None
+
+    min_x = min(point.x for point in corners)
+    max_x = max(point.x for point in corners)
+
+    min_y = min(point.y for point in corners)
+    max_y = max(point.y for point in corners)
+
+    min_z = min(point.z for point in corners)
+    max_z = max(point.z for point in corners)
+
+    return {
+        "min_x": min_x,
+        "max_x": max_x,
+        "min_y": min_y,
+        "max_y": max_y,
+        "min_z": min_z,
+        "max_z": max_z,
+        "width": max_x - min_x,
+        "depth": max_y - min_y,
+        "height": max_z - min_z,
+        "center_x": (min_x + max_x) / 2,
+        "center_y": (min_y + max_y) / 2,
+        "center_z": (min_z + max_z) / 2
+    }
+
+
+def duplicate_obstacle_asset(
+    source,
+    x,
+    y,
+    floor_z,
+    collection,
+    rng,
+    obstacle_index
+):
+
+    source_objects = get_asset_hierarchy(source)
+
+    duplicates = {}
+    original_world_matrices = {}
+
+    # Duplicate every object in the hierarchy.
+    for original in source_objects:
+
+        duplicate = original.copy()
+
+        if original.data and original.type == "MESH":
+            duplicate.data = original.data.copy()
+
+        duplicate.name = (
+            f"Obstacle_{obstacle_index:03d}_"
+            f"{original.name}"
+        )
+
+        collection.objects.link(duplicate)
+
+        duplicates[original] = duplicate
+
+        original_world_matrices[original] = (
+            original.matrix_world.copy()
+        )
+
+    # Rebuild the parent hierarchy.
+    for original, duplicate in duplicates.items():
+
+        if original.parent in duplicates:
+            duplicate.parent = duplicates[original.parent]
+        else:
+            duplicate.parent = None
+
+        duplicate.matrix_world = (
+            original_world_matrices[original].copy()
+        )
+
+    duplicate_objects = list(duplicates.values())
+
+    bpy.context.view_layer.update()
+
+    # Get combined asset bounds.
+    bounds = get_world_bounds(duplicate_objects)
+
+    if bounds is None:
+        raise RuntimeError(
+            f"Asset '{source.name}' contains no mesh geometry."
+        )
+
+    if bounds["width"] < 0.001 or bounds["depth"] < 0.001:
+        raise RuntimeError(
+            f"Asset '{source.name}' has invalid dimensions."
+        )
+
+    # Randomly rotate the complete asset.
+    angle = rng.uniform(0, 2 * math.pi)
+
+    center = Vector((
+        bounds["center_x"],
+        bounds["center_y"],
+        bounds["center_z"]
+    ))
+
+    rotate_transform = (
+        Matrix.Translation(center)
+        @ Matrix.Rotation(angle, 4, "Z")
+        @ Matrix.Translation(-center)
+    )
+
+    for obj in duplicate_objects:
+        obj.matrix_world = (
+            rotate_transform @ obj.matrix_world
+        )
+
+    bpy.context.view_layer.update()
+
+    bounds = get_world_bounds(duplicate_objects)
+
+    if bounds is None:
+        raise RuntimeError(
+            f"Could not calculate bounds for '{source.name}'."
+        )
+
+    # Scale the complete asset to fit the tile.
+    current_footprint = max(
+        bounds["width"],
+        bounds["depth"]
+    )
+
+    current_height = max(
+        bounds["height"],
+        0.001
+    )
+
+    footprint_factor = (
+        OBSTACLE_MAX_FOOTPRINT / current_footprint
+    )
+
+    height_factor = (
+        OBSTACLE_MAX_HEIGHT / current_height
+    )
+
+    fit_factor = min(
+        footprint_factor,
+        height_factor
+    )
+
+    variation = rng.uniform(
+        OBSTACLE_SCALE_VARIATION[0],
+        OBSTACLE_SCALE_VARIATION[1]
+    )
+
+    final_scale = fit_factor * variation
+
+    center = Vector((
+        bounds["center_x"],
+        bounds["center_y"],
+        bounds["center_z"]
+    ))
+
+    scale_matrix = Matrix.Diagonal((
+        final_scale,
+        final_scale,
+        final_scale,
+        1.0
+    ))
+
+    scale_transform = (
+        Matrix.Translation(center)
+        @ scale_matrix
+        @ Matrix.Translation(-center)
+    )
+
+    for obj in duplicate_objects:
+        obj.matrix_world = (
+            scale_transform @ obj.matrix_world
+        )
+
+    bpy.context.view_layer.update()
+
+    # Position the complete asset on its tile.
+    bounds = get_world_bounds(duplicate_objects)
+
+    if bounds is None:
+        raise RuntimeError(
+            f"Could not position asset '{source.name}'."
+        )
+
+    translation = Matrix.Translation((
+        x - bounds["center_x"],
+        y - bounds["center_y"],
+        floor_z - bounds["min_z"]
+    ))
+
+    for obj in duplicate_objects:
+        obj.matrix_world = (
+            translation @ obj.matrix_world
+        )
+
+    bpy.context.view_layer.update()
+
+    return duplicates[source]
+
+
+
+def create_mesh_object(
+    name,
+    vertices,
+    faces,
+    material,
+    collection
+):
+
+    mesh = bpy.data.meshes.new(name + "_Mesh")
+    mesh.from_pydata(vertices, [], faces)
+    mesh.materials.append(material)
+    mesh.update()
+
+    obj = bpy.data.objects.new(name, mesh)
+    collection.objects.link(obj)
+
+    return obj
+
+
+def add_box(
+    vertices,
+    faces,
+    center,
+    dimensions,
+    angle=0.0
+):
+
+    cx, cy, cz = center
+    dx, dy, dz = dimensions
+
+    start = len(vertices)
+
+    for x, y, z in [
+        (-dx/2, -dy/2, -dz/2),
+        ( dx/2, -dy/2, -dz/2),
+        ( dx/2,  dy/2, -dz/2),
+        (-dx/2,  dy/2, -dz/2),
+        (-dx/2, -dy/2,  dz/2),
+        ( dx/2, -dy/2,  dz/2),
+        ( dx/2,  dy/2,  dz/2),
+        (-dx/2,  dy/2,  dz/2),
+    ]:
+
+        rotated_x = x * math.cos(angle) - y * math.sin(angle)
+        rotated_y = x * math.sin(angle) + y * math.cos(angle)
+
+        vertices.append((
+            cx + rotated_x,
+            cy + rotated_y,
+            cz + z
+        ))
+
+    faces.extend([
+        (start+0, start+3, start+2, start+1),
+        (start+4, start+5, start+6, start+7),
+        (start+0, start+1, start+5, start+4),
+        (start+1, start+2, start+6, start+5),
+        (start+2, start+3, start+7, start+6),
+        (start+3, start+0, start+4, start+7),
+    ])
+
+
+
+def create_continuous_floors(data, materials, collection):
+
+    floor_types = {
+        "floor",
+        "wall",
+        "stair_head",
+        "slide_tail"
+    }
+
+    floors = {}
+
+    original_floor_levels = [
+        round(float(node["position"][2]), 5)
+        for node in data["graph"]["nodes"]
+    ]
+
+    lowest_original_z = min(original_floor_levels)
+
+    for node in data["graph"]["nodes"]:
+
+        x, y, z = node["position"]
+        node_type = node["attributes"]["type"]
+
+        if node_type in floor_types:
+
+            floor_key = round(visual_z(z), 5)
+
+            floors.setdefault(floor_key, set()).add((
+                round(float(x), 5),
+                round(float(y), 5)
+            ))
+
+    # Create the complete bottom floor.
+    all_bottom_nodes = [
+        node for node in data["graph"]["nodes"]
+        if round(float(node["position"][2]), 5)
+        == lowest_original_z
+    ]
+
+    bottom_floor_z = round(visual_z(lowest_original_z), 5)
+
+    bottom_x = {
+        round(float(node["position"][0]), 5)
+        for node in all_bottom_nodes
+    }
+
+    bottom_y = {
+        round(float(node["position"][1]), 5)
+        for node in all_bottom_nodes
+    }
+
+    floors.setdefault(bottom_floor_z, set()).update(
+        (x, y)
+        for x in bottom_x
+        for y in bottom_y
+    )
+
+    print("Bottom floor tiles:", len(floors[bottom_floor_z]))
+
+    # Find openings for slides.
+    slide_openings = {}
+
+    for route in data["routes"]:
+
+        if route["type"] != "slide":
+            continue
+
+        source = tuple(float(v) for v in route["source"])
+        target = tuple(float(v) for v in route["target"])
+
+        head = source if source[2] > target[2] else target
+
+        head_floor = round(visual_z(head[2]), 5)
+
+        head_cell = (
+            round(head[0], 5),
+            round(head[1], 5)
+        )
+
+        if head_floor in floors and head_cell in floors[head_floor]:
+            slide_openings.setdefault(head_floor, set()).add(head_cell)
+
+    bottom_floor_z = min(floors.keys())
+
+    for floor_z, openings in slide_openings.items():
+
+        if floor_z == bottom_floor_z:
+            continue
+
+        floors[floor_z] -= openings
+
+        print(
+            f"Slide head openings at floor {floor_z}: "
+            f"{len(openings)} tiles removed"
+        )
+
+    # Build the floor mesh.
+    vertices = []
+    faces = []
+    face_material_indices = []
+    vertex_lookup = {}
+
+    half = FLOOR_CELL_SIZE / 2
+
+    def get_vertex(x, y, z):
+
+        key = (
+            round(x, 6),
+            round(y, 6),
+            round(z, 6)
+        )
+
+        if key not in vertex_lookup:
+
+            vertex_lookup[key] = len(vertices)
+            vertices.append(key)
+
+        return vertex_lookup[key]
+
+    for floor_z, cells in floors.items():
+
+        bottom_z = floor_z - FLOOR_THICKNESS
+
+        for x, y in cells:
+
+            x0 = x - half
+            x1 = x + half
+            y0 = y - half
+            y1 = y + half
+
+            v00 = get_vertex(x0, y0, floor_z)
+            v10 = get_vertex(x1, y0, floor_z)
+            v11 = get_vertex(x1, y1, floor_z)
+            v01 = get_vertex(x0, y1, floor_z)
+
+            # Alternate tile colours in a checkerboard pattern.
+            tile_parity = (
+                int(round(x)) + int(round(y))
+            ) % 2
+
+            tile_material_index = 1 if tile_parity else 0
+
+            faces.append((v00, v10, v11, v01))
+            face_material_indices.append(tile_material_index)
+
+            neighbours = [
+                ((round(x - 1, 5), y), (v00, v01),
+                 (x0, y0), (x0, y1)),
+
+                ((round(x + 1, 5), y), (v11, v10),
+                 (x1, y1), (x1, y0)),
+
+                ((x, round(y - 1, 5)), (v10, v00),
+                 (x1, y0), (x0, y0)),
+
+                ((x, round(y + 1, 5)), (v01, v11),
+                 (x0, y1), (x1, y1))
+            ]
+
+            for neighbour, edge, p1, p2 in neighbours:
+
+                if neighbour not in cells:
+
+                    a, b = edge
+
+                    px1, py1 = p1
+                    px2, py2 = p2
+
+                    lower_a = get_vertex(px1, py1, bottom_z)
+                    lower_b = get_vertex(px2, py2, bottom_z)
+
+                    faces.append((a, b, lower_b, lower_a))
+
+                    # Side faces use the original floor colour.
+                    face_material_indices.append(0)
+
+    if faces:
+
+        mesh = bpy.data.meshes.new(
+            "Continuous_Building_Floors_Mesh"
+        )
+
+        mesh.from_pydata(vertices, [], faces)
+
+        # Both materials are assigned to the same floor mesh.
+        mesh.materials.append(materials["floor"])
+        mesh.materials.append(materials["floor_alt"])
+
+        mesh.update()
+
+        # Assign the alternating colour to each top tile.
+        for polygon, material_index in zip(
+            mesh.polygons,
+            face_material_indices
+        ):
+            polygon.material_index = material_index
+
+        obj = bpy.data.objects.new(
+            "Continuous_Building_Floors",
+            mesh
+        )
+
+        collection.objects.link(obj)
+
+        print("Created checkerboard floor design.")
+
+
+
+def create_building_walls(data, collection, obstacle_assets):
+
+    rng = random.Random(OBSTACLE_RANDOM_SEED)
+
+    obstacle_index = 0
+
+    for node in data["graph"]["nodes"]:
+
+        x, y, z = node["position"]
+        node_type = node["attributes"]["type"]
+
+        if node_type != "wall":
+            continue
+
+
+        source = rng.choice(obstacle_assets)
+
+        floor_z = visual_z(z)
+
+        obstacle_index += 1
+
+        obj = duplicate_obstacle_asset(
+            source,
+            x,
+            y,
+            floor_z,
+            collection,
+            rng,
+            obstacle_index
+        )
+
+        print(
+            f"Placed complete asset {source.name} "
+            f"at ({x}, {y}, {floor_z})"
+        )
+
+
+    print(f"Created {obstacle_index} complete obstacle assets.")
+
+
+
+def create_building_structure(
+    data,
+    materials,
+    collection,
+    obstacle_assets
+):
+
+    create_continuous_floors(
+        data,
+        materials,
+        collection
+    )
+
+    create_building_walls(
+        data,
+        collection,
+        obstacle_assets
+    )
+
+
+def create_staircases(data, materials, collection):
+
+    stair_index = 0
+
+    for route in data["routes"]:
+
+        if route["type"] != "stair":
+            continue
+
+        points = [
+            Vector((
+                point[0],
+                point[1],
+                visual_z(point[2])
+            ))
+            for point in route["geometry"]
+        ]
+
+        if len(points) < 2:
+            continue
+
+        horizontal_distance = sum(
+            Vector((b.x - a.x, b.y - a.y, 0)).length
+            for a, b in zip(points[:-1], points[1:])
+        )
+
+        height_difference = abs(points[-1].z - points[0].z)
+
+        if height_difference < 0.001:
+            continue
+
+        vertices = []
+        faces = []
+
+        if horizontal_distance < 0.001:
+
+            start = points[0]
+            end = points[-1]
+
+            direction = 1 if end.z > start.z else -1
+
+            number_of_steps = max(
+                8,
+                math.ceil(height_difference / 0.12)
+            )
+
+            footprint = TILE_SIZE * 0.72
+            stair_width = TILE_SIZE * 0.25
+            landing_depth = TILE_SIZE * 0.18
+
+            flight_run = (footprint - landing_depth) / 2
+
+            x_start = start.x - footprint / 2
+            y_start = start.y - stair_width / 2
+
+            steps_per_flight = number_of_steps // 2
+
+            for i in range(number_of_steps):
+
+                if i < steps_per_flight:
+
+                    local_i = i
+                    flight_t = (local_i + 1) / steps_per_flight
+
+                    x = (
+                        x_start
+                        + flight_run * (local_i + 0.5) / steps_per_flight
+                    )
+
+                    y = y_start + stair_width / 2
+
+                    z = (
+                        start.z
+                        + direction * height_difference * 0.5 * flight_t
+                    )
+
+                else:
+
+                    local_i = i - steps_per_flight
+                    second_steps = number_of_steps - steps_per_flight
+                    flight_t = (local_i + 1) / second_steps
+
+                    x = (
+                        x_start
+                        + flight_run
+                        - flight_run * (local_i + 0.5) / second_steps
+                    )
+
+                    y = (
+                        y_start
+                        + stair_width
+                        + landing_depth
+                    )
+
+                    z = (
+                        start.z
+                        + direction * height_difference * (
+                            0.5 + 0.5 * flight_t
+                        )
+                    )
+
+                add_box(
+                    vertices,
+                    faces,
+                    (
+                        x,
+                        y,
+                        z - STAIR_THICKNESS / 2
+                    ),
+                    (
+                        max(flight_run / steps_per_flight - STAIR_GAP, 0.04),
+                        stair_width,
+                        STAIR_THICKNESS
+                    )
+                )
+
+            landing_z = start.z + direction * height_difference / 2
+
+            add_box(
+                vertices,
+                faces,
+                (
+                    x_start + flight_run,
+                    y_start + stair_width / 2 + landing_depth / 2,
+                    landing_z - STAIR_THICKNESS / 2
+                ),
+                (
+                    landing_depth,
+                    stair_width + landing_depth,
+                    STAIR_THICKNESS
+                )
+            )
+        else:
+
+            number_of_steps = max(
+                3,
+                math.ceil(horizontal_distance / 0.28),
+                math.ceil(height_difference / 0.18)
+            )
+
+            segment_lengths = [
+                (b - a).length
+                for a, b in zip(points[:-1], points[1:])
+            ]
+
+            total_length = sum(segment_lengths)
+
+            if total_length < 0.001:
+                continue
+
+            sampled_points = []
+
+            for i in range(number_of_steps + 1):
+
+                target_distance = total_length * i / number_of_steps
+                accumulated = 0.0
+
+                for j, segment_length in enumerate(segment_lengths):
+
+                    if accumulated + segment_length >= target_distance:
+
+                        local_t = (
+                            (target_distance - accumulated) / segment_length
+                            if segment_length > 0
+                            else 0
+                        )
+
+                        sampled_points.append(
+                            points[j].lerp(points[j + 1], local_t)
+                        )
+                        break
+
+                    accumulated += segment_length
+
+                else:
+                    sampled_points.append(points[-1].copy())
+
+            for i in range(number_of_steps):
+
+                current = sampled_points[i]
+                next_point = sampled_points[i + 1]
+
+                horizontal = Vector((
+                    next_point.x - current.x,
+                    next_point.y - current.y,
+                    0
+                ))
+
+                step_depth = horizontal.length
+
+                if step_depth < 0.001:
+                    continue
+
+                angle = math.atan2(horizontal.y, horizontal.x)
+
+                add_box(
+                    vertices,
+                    faces,
+                    (
+                        (current.x + next_point.x) / 2,
+                        (current.y + next_point.y) / 2,
+                        next_point.z - STAIR_THICKNESS / 2
+                    ),
+                    (
+                        max(step_depth - STAIR_GAP, 0.04),
+                        STAIR_WIDTH,
+                        STAIR_THICKNESS
+                    ),
+                    angle
+                )
+
+        if not faces:
+            continue
+
+        stair_index += 1
+
+        obj = create_mesh_object(
+            f"Stair_{stair_index:02d}",
+            vertices,
+            faces,
+            materials["stair"],
+            collection
+        )
+
+        bevel = obj.modifiers.new(
+            name="Soft_Stair_Edges",
+            type="BEVEL"
+        )
+        bevel.width = 0.012
+        bevel.segments = 2
+
+        obj["route_id"] = route["id"]
+        obj["source"] = str(route["source"])
+        obj["target"] = str(route["target"])
+
+        print(f"Created {obj.name}: {route['id']}")
+
+
+
+def create_slide(route, material, collection):
+
+    points = [
+        Vector((
+            point[0],
+            point[1],
+            visual_z(point[2])
+        ))
+        for point in route["geometry"]
+    ]
+
+    if len(points) < 2:
+        return
+
+    vertices = []
+    faces = []
+
+    for i, point in enumerate(points):
+
+        if i == 0:
+            tangent = points[1] - points[0]
+
+        elif i == len(points) - 1:
+            tangent = points[-1] - points[-2]
+
+        else:
+            tangent = points[i + 1] - points[i - 1]
+
+        side = Vector((-tangent.y, tangent.x, 0))
+
+        if side.length < 0.001:
+            side = Vector((1, 0, 0))
+
+        side.normalize()
+        side *= SLIDE_WIDTH / 2
+
+        vertices.append(tuple(point - side))
+        vertices.append(tuple(point + side))
+
+    for i in range(len(points) - 1):
+
+        a = i * 2
+
+        faces.append((
+            a,
+            a + 1,
+            a + 3,
+            a + 2
+        ))
+
+    obj = create_mesh_object(
+        f"Slide_{route['id']}",
+        vertices,
+        faces,
+        material,
+        collection
+    )
+
+    solidify = obj.modifiers.new(
+        name="Slide_Thickness",
+        type="SOLIDIFY"
+    )
+    solidify.thickness = 0.06
+
+    bevel = obj.modifiers.new(
+        name="Slide_Soft_Edges",
+        type="BEVEL"
+    )
+    bevel.width = 0.025
+    bevel.segments = 2
+
+
+def create_slides(data, materials, collection):
+
+    for route in data["routes"]:
+
+        if route["type"] == "slide":
+
+            create_slide(
+                route,
+                materials["slide"],
+                collection
+            )
+
+
+
+def create_marker(name, position, material, collection):
+
+    bpy.ops.mesh.primitive_uv_sphere_add(
+        segments=24,
+        ring_count=16,
+        radius=MARKER_RADIUS,
+        location=(
+            position[0],
+            position[1],
+            visual_z(position[2]) + MARKER_RADIUS
+        )
+    )
+
+    obj = bpy.context.object
+    obj.name = name
+    obj.data.materials.append(material)
+
+    move_to_collection(obj, collection)
+
+
+def create_markers(data, materials, collection):
+
+    building = data["building"]
+
+    create_marker(
+        "Start",
+        building["start"],
+        materials["start"],
+        collection
+    )
+
+    create_marker(
+        "Exit",
+        building["exit"],
+        materials["exit"],
+        collection
+    )
+
+
+PYTHON_EXECUTABLE = (
+    r"C:\Users\Dimitra\AppData\Local\Microsoft\WindowsApps"
+    r"\PythonSoftwareFoundation.Python.3.11_qbz5n2kfra8p0\python.exe"
+)
+
+
+def read_controller_settings():
+
+    controller = bpy.data.objects.get("EscapeRoom Controller")
+
+    if controller is None:
+        raise RuntimeError("EscapeRoom Controller not found!")
+
+    modifier = controller.modifiers.get("EscapeRoom Settings")
+
+    if modifier is None or modifier.node_group is None:
+        raise RuntimeError("EscapeRoom Settings modifier not found!")
+
+    settings = {
+        "Difficulty": 6,
+        "Number of Humans": 3,
+        "Random Seed": 10
+    }
+
+    print("\n--- GEOMETRY NODES CONTROLLER VALUES ---")
+
+    for socket in modifier.node_group.interface.items_tree:
+
+        if getattr(socket, "item_type", None) != "SOCKET":
+            continue
+
+        if socket.in_out != "INPUT":
+            continue
+
+        if socket.name not in settings:
+            continue
+
+        identifier = socket.identifier
+
+        if identifier in modifier:
+            settings[socket.name] = modifier[identifier]
+        else:
+            settings[socket.name] = socket.default_value
+
+        print(socket.name, "=", settings[socket.name])
+
+    print("----------------------------------------")
+
+    return settings
+
+
+def run_building_generator(settings):
+
+    difficulty = settings["Difficulty"]
+    number_of_humans = settings["Number of Humans"]
+    seed = settings["Random Seed"]
+
+    command = [
+        PYTHON_EXECUTABLE,
+        str(EXPORT_SCRIPT),
+        str(difficulty),
+        str(seed),
+        str(number_of_humans)
+    ]
+
+
+    print("RUNNING BUILDING GENERATOR")
+    print("Python:", PYTHON_EXECUTABLE)
+    print("Project:", PROJECT_ROOT)
+    print("Script:", EXPORT_SCRIPT)
+    print("Settings:", settings)
+
+
+    result = subprocess.run(
+        command,
+        cwd=str(PROJECT_ROOT),
+        capture_output=True,
+        text=True
+    )
+
+    print(result.stdout)
+
+    if result.stderr:
+        print("GENERATOR STDERR:")
+        print(result.stderr)
+
+    if result.returncode != 0:
+
+        raise RuntimeError(
+            "Building generator failed!\n\n"
+            "STDOUT:\n"
+            + result.stdout
+            + "\nSTDERR:\n"
+            + result.stderr
+        )
+
+    print("BUILDING GENERATOR FINISHED SUCCESSFULLY!")
+
+
+
+def generate_building():
+
+    settings = read_controller_settings()
+
+    run_building_generator(settings)
+
+    data = load_building_data()
+
+    materials = create_materials()
+
+    # Read the original assets.
+    # This does NOT modify or move anything in Obstacles.
+    obstacle_assets = get_obstacle_assets()
+
+    # All newly generated objects go into this collection.
+    collection = create_generated_collection()
+
+    create_building_structure(
+        data,
+        materials,
+        collection,
+        obstacle_assets
+    )
+
+    create_staircases(
+        data,
+        materials,
+        collection
+    )
+
+    create_slides(
+        data,
+        materials,
+        collection
+    )
+
+    create_markers(
+        data,
+        materials,
+        collection
+    )
+
+    print("ESCAPE ROOM GENERATED!")
+    
+
+generate_building()

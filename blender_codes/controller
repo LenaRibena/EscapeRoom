@@ -1,0 +1,102 @@
+
+import bpy
+
+# Remove an old controller if it exists
+old = bpy.data.objects.get("EscapeRoom Controller")
+if old:
+    bpy.data.objects.remove(old, do_unlink=True)
+
+# Create controller object
+mesh = bpy.data.meshes.new("EscapeRoom Controller Mesh")
+controller = bpy.data.objects.new("EscapeRoom Controller", mesh)
+bpy.context.collection.objects.link(controller)
+
+controller.hide_render = True
+controller.display_type = 'WIRE'
+controller.location = (0, 0, -10)
+
+# Create Geometry Nodes group
+node_group = bpy.data.node_groups.new(
+    "EscapeRoom Settings",
+    "GeometryNodeTree"
+)
+
+# Geometry input and output
+node_group.interface.new_socket(
+    name="Geometry",
+    in_out='INPUT',
+    socket_type='NodeSocketGeometry'
+)
+
+node_group.interface.new_socket(
+    name="Geometry",
+    in_out='OUTPUT',
+    socket_type='NodeSocketGeometry'
+)
+
+# Difficulty
+difficulty = node_group.interface.new_socket(
+    name="Difficulty",
+    in_out='INPUT',
+    socket_type='NodeSocketInt'
+)
+difficulty.default_value = 6
+difficulty.min_value = 1
+difficulty.max_value = 10
+
+# Number of humans
+humans = node_group.interface.new_socket(
+    name="Number of Humans",
+    in_out='INPUT',
+    socket_type='NodeSocketInt'
+)
+humans.default_value = 3
+humans.min_value = 1
+humans.max_value = 20
+
+# Random seed
+seed = node_group.interface.new_socket(
+    name="Random Seed",
+    in_out='INPUT',
+    socket_type='NodeSocketInt'
+)
+seed.default_value = 10
+seed.min_value = 0
+
+# Create nodes
+nodes = node_group.nodes
+links = node_group.links
+
+group_input = nodes.new("NodeGroupInput")
+group_output = nodes.new("NodeGroupOutput")
+
+links.new(
+    group_input.outputs["Geometry"],
+    group_output.inputs["Geometry"]
+)
+
+# Add Geometry Nodes modifier
+modifier = controller.modifiers.new(
+    name="EscapeRoom Settings",
+    type='NODES'
+)
+modifier.node_group = node_group
+
+# Explicitly set modifier values
+for socket in node_group.interface.items_tree:
+    if getattr(socket, "item_type", None) == "SOCKET":
+        if socket.in_out == "INPUT":
+            if socket.name == "Difficulty":
+                modifier[socket.identifier] = 6
+            elif socket.name == "Number of Humans":
+                modifier[socket.identifier] = 3
+            elif socket.name == "Random Seed":
+                modifier[socket.identifier] = 10
+
+# Select controller
+bpy.ops.object.select_all(action='DESELECT')
+controller.select_set(True)
+bpy.context.view_layer.objects.active = controller
+
+print("EscapeRoom Controller created successfully!")
+
